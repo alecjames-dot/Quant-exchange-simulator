@@ -61,6 +61,7 @@ from nexus_sim.display.export import (
     export_simulation_results,
     export_heatmap,
     export_comparison_table,
+    export_solvency_report,
 )
 from nexus_sim.analysis.comparison import run_comparison, list_competitors
 from nexus_sim.analysis.sensitivity import (
@@ -111,6 +112,301 @@ class SessionState:
 
 
 session = SessionState()
+
+
+def _run_scenario_silent(
+    scenario: CrashScenario,
+    state: SimulationState,
+    positions: list[Position],
+) -> tuple:
+    """Run a crash scenario without any terminal output. Resets position state in place."""
+    for p in positions:
+        p.is_liquidated = False
+        p.compute_prices(state.exchange.mm_ratio)
+
+    mp_config = MarkPriceConfig(
+        block_time_ms=state.exchange.block_time_ms,
+        max_price_change_pct=state.exchange.max_price_change_pct,
+        phase=state.exchange.phase,
+        max_oracle_age_ms=state.exchange.max_oracle_age_ms,
+        max_confidence_ratio=state.exchange.max_confidence_ratio,
+        ema_decay_blocks=state.exchange.ema_decay_blocks,
+        max_basis_pct=state.exchange.max_basis_pct,
+    )
+    mark_prices, _ = run_mark_price_vectorized(mp_config, scenario.prices)
+
+    ob_config = OrderBookConfig(
+        depth_per_side_usd=state.market.book_depth_usd,
+        spread_pct=state.market.spread_pct,
+        shape=state.market.book_shape,
+        num_levels=state.market.num_levels,
+    )
+    orderbook = OrderBook(config=ob_config)
+    orderbook.generate(state.entry_price)
+
+    ins_config = InsuranceFundConfig(
+        initial_balance=state.insurance.initial_balance,
+        treasury_backstop=state.insurance.treasury_backstop,
+        target_ratio=state.insurance.target_ratio,
+    )
+    insurance = InsuranceFund(config=ins_config)
+
+    liq_config = LiquidationConfig(
+        mm_ratio=state.exchange.mm_ratio,
+        max_leverage=state.exchange.max_leverage,
+        max_liquidations_per_block=state.exchange.max_liquidations_per_block,
+        use_dual_mark_price=state.exchange.use_dual_mark_price,
+        same_block_execution=state.exchange.same_block_execution,
+        cascade_dampening=state.exchange.cascade_dampening,
+    )
+
+    refresh_blocks = max(1, int(state.market.book_refresh_rate_ms / state.exchange.block_time_ms))
+    result = run_simulation(mark_prices, positions, orderbook, insurance, liq_config, refresh_blocks)
+    return result, insurance
+
+
+def _classify_solvency(result, insurance: InsuranceFund) -> str:
+    """Return SOLVENT / STRESSED / CRITICAL / FAILED based on simulation outcome."""
+    if insurance.balance < 0:
+        return "FAILED"
+    if insurance.treasury_used > 0:
+        return "CRITICAL"
+    liq_pct = result.total_liquidated / result.total_positions * 100 if result.total_positions > 0 else 0
+    if liq_pct >= 30:
+        return "STRESSED"
+    return "SOLVENT"
+
+
+def _build_recommendations(scenario_data: list[dict], state: SimulationState) -> list[dict]:
+    """Derive actionable parameter recommendations from scenario results."""
+    recommendations: list[dict] = []
+
+    failed   = [s for s in scenario_data if s["status"] == "FAILED"]
+    critical = [s for s in scenario_data if s["status"] == "CRITICAL"]
+
+    # Insurance fund
+    if failed:
+        max_deficit = max(abs(min(s["final_balance"], 0)) for s in failed)
+        needed = state.insurance.initial_balance + max_deficit * 1.3
+        recommendations.append({
+            "severity": "URGENT",
+            "param": "insurance_balance",
+            "current": f"${state.insurance.initial_balance:,.0f}",
+            "suggested": f"${needed:,.0f}",
+            "reason": (
+                f"Fund fully depleted in: {', '.join(s['name'] for s in failed)}. "
+                f"Max deficit: ${max_deficit:,.0f}. Suggested balance adds 30% safety buffer."
+            ),
+            "command": f"set insurance_balance {needed:.0f}",
+        })
+    elif critical:
+        max_treasury = max(s["treasury_used"] for s in critical)
+        needed = state.insurance.initial_balance + max_treasury * 1.25
+        recommendations.append({
+            "severity": "HIGH",
+            "param": "insurance_balance",
+            "current": f"${state.insurance.initial_balance:,.0f}",
+            "suggested": f"${needed:,.0f}",
+            "reason": (
+                f"Treasury backstop activated in: {', '.join(s['name'] for s in critical)}. "
+                f"Max treasury used: ${max_treasury:,.0f}."
+            ),
+            "command": f"set insurance_balance {needed:.0f}",
+        })
+
+    # Cascade depth
+    max_cascade = max(s["cascade_depth"] for s in scenario_data)
+    if max_cascade > 10 and not state.exchange.cascade_dampening:
+        recommendations.append({
+            "severity": "HIGH",
+            "param": "cascade_dampening",
+            "current": "off",
+            "suggested": "on",
+            "reason": (
+                f"Cascade depth reached {max_cascade}. Dampening re-evaluates positions after each "
+                f"liquidation, preventing runaway cascade chains."
+            ),
+            "command": "set opt.cascade_dampen on",
+        })
+
+    # Liquidation rate
+    max_liq_pct = max(s["liq_pct"] for s in scenario_data)
+    worst_scenario = max(scenario_data, key=lambda s: s["liq_pct"])
+    if max_liq_pct > 50:
+        suggested_mm = min(state.exchange.mm_ratio * 1.5 * 100, 10.0)
+        recommendations.append({
+            "severity": "HIGH",
+            "param": "mm_ratio",
+            "current": f"{state.exchange.mm_ratio * 100:.1f}%",
+            "suggested": f"{suggested_mm:.1f}%",
+            "reason": (
+                f"{max_liq_pct:.0f}% of positions liquidated in '{worst_scenario['name']}'. "
+                f"A higher MM ratio widens the buffer between IM and liquidation price."
+            ),
+            "command": f"set mm_ratio {suggested_mm:.1f}",
+        })
+    elif max_liq_pct > 30:
+        suggested_leverage = max(10, int(state.exchange.max_leverage * 0.75))
+        recommendations.append({
+            "severity": "MEDIUM",
+            "param": "leverage_max",
+            "current": f"{state.exchange.max_leverage}x",
+            "suggested": f"{suggested_leverage}x",
+            "reason": (
+                f"{max_liq_pct:.0f}% liquidation rate in '{worst_scenario['name']}'. "
+                f"Reducing max leverage decreases the number of at-risk positions."
+            ),
+            "command": f"set leverage_max {suggested_leverage}",
+        })
+
+    # Fill quality
+    valid_fills = [s["worst_fill_ratio"] for s in scenario_data if s["worst_fill_ratio"] > 0]
+    if valid_fills:
+        min_fill = min(valid_fills)
+        if min_fill < 0.85:
+            suggested_depth = state.market.book_depth_usd * 2
+            recommendations.append({
+                "severity": "MEDIUM",
+                "param": "book_depth",
+                "current": f"${state.market.book_depth_usd:,.0f}",
+                "suggested": f"${suggested_depth:,.0f}",
+                "reason": (
+                    f"Worst fill at {min_fill * 100:.0f}% of mark price. A deeper order book "
+                    f"reduces liquidation slippage and shrinks insurance fund deficits."
+                ),
+                "command": f"set book_depth {suggested_depth:.0f}",
+            })
+
+    if not recommendations:
+        recommendations.append({
+            "severity": "OK",
+            "param": "—",
+            "current": "—",
+            "suggested": "—",
+            "reason": "Exchange remains solvent across all tested scenarios. No changes required.",
+            "command": "",
+        })
+
+    return recommendations
+
+
+def _handle_solvency_report() -> None:
+    """Run all scenarios against current config and output a recommendation report."""
+    state = session.sim_state
+
+    if not session.positions:
+        session.regenerate_positions()
+
+    entry     = state.entry_price
+    block_ms  = state.exchange.block_time_ms
+
+    scenarios: list[CrashScenario] = []
+    for name in list_historical_crashes():
+        scenarios.append(load_historical_crash(name, block_ms))
+    scenarios += [
+        generate_instant_crash(entry, 20, block_ms),
+        generate_instant_crash(entry, 40, block_ms),
+        generate_cascade_crash(entry, 5, 8, 30, block_ms),
+        generate_vshape_crash(entry, 20, 120, block_ms),
+    ]
+
+    console.print(f"\n[bold]Solvency Analysis[/bold] — {len(scenarios)} scenarios against current config\n")
+
+    scenario_data: list[dict] = []
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Running scenarios...", total=len(scenarios))
+        for scenario in scenarios:
+            result, insurance = _run_scenario_silent(scenario, state, session.positions)
+            liq_pct = (
+                result.total_liquidated / result.total_positions * 100
+                if result.total_positions > 0 else 0.0
+            )
+            scenario_data.append({
+                "name": scenario.name,
+                "status": _classify_solvency(result, insurance),
+                "liq_pct": liq_pct,
+                "insurance_delta": insurance.balance - insurance.config.initial_balance,
+                "final_balance": insurance.balance,
+                "treasury_used": insurance.treasury_used,
+                "cascade_depth": result.max_cascade_depth,
+                "worst_fill_ratio": result.worst_fill_ratio,
+                "total_liquidated": result.total_liquidated,
+                "total_positions": result.total_positions,
+            })
+            progress.advance(task)
+
+    recommendations = _build_recommendations(scenario_data, state)
+
+    # Terminal results table
+    from rich.table import Table
+    STATUS_STYLE = {
+        "SOLVENT": "green", "STRESSED": "yellow",
+        "CRITICAL": "red", "FAILED": "bold red",
+    }
+    table = Table(title="Scenario Results", show_header=True, header_style="bold cyan")
+    table.add_column("Scenario",      style="cyan", min_width=18)
+    table.add_column("Status",        justify="center", min_width=10)
+    table.add_column("Liq %",         justify="right")
+    table.add_column("Fund Delta",    justify="right")
+    table.add_column("Treasury Used", justify="right")
+    table.add_column("Cascade",       justify="right")
+    table.add_column("Fill %",        justify="right")
+
+    for s in scenario_data:
+        style      = STATUS_STYLE.get(s["status"], "white")
+        delta_str  = f"${s['insurance_delta']:+,.0f}"
+        treas_str  = f"${s['treasury_used']:,.0f}" if s["treasury_used"] > 0 else "—"
+        fill_str   = f"{s['worst_fill_ratio'] * 100:.0f}%" if s["worst_fill_ratio"] > 0 else "—"
+        table.add_row(
+            s["name"],
+            f"[{style}]{s['status']}[/{style}]",
+            f"{s['liq_pct']:.1f}%",
+            delta_str,
+            treas_str,
+            str(s["cascade_depth"]),
+            fill_str,
+        )
+    console.print(table)
+
+    # Terminal recommendations
+    console.print("\n[bold]Recommendations[/bold]\n")
+    SEV_STYLE = {
+        "URGENT": "bold red", "HIGH": "red",
+        "MEDIUM": "yellow",   "LOW": "cyan", "OK": "green",
+    }
+    for rec in recommendations:
+        style = SEV_STYLE.get(rec["severity"], "white")
+        console.print(
+            f"  [{style}][{rec['severity']}][/{style}]  "
+            f"[bold]{rec['param']}[/bold]  {rec['current']} → {rec['suggested']}"
+        )
+        console.print(f"    {rec['reason']}")
+        if rec["command"]:
+            console.print(f"    [dim]Fix: {rec['command']}[/dim]")
+        console.print()
+
+    # PNG export for dashboard
+    path = export_solvency_report(
+        scenario_data=scenario_data,
+        recommendations=recommendations,
+        exchange_config={
+            "block_time_ms":      state.exchange.block_time_ms,
+            "mm_ratio_pct":       state.exchange.mm_ratio * 100,
+            "max_leverage":       state.exchange.max_leverage,
+            "book_depth_usd":     state.market.book_depth_usd,
+            "insurance_balance":  state.insurance.initial_balance,
+            "treasury_backstop":  state.insurance.treasury_backstop,
+            "phase":              state.exchange.phase,
+            "cascade_dampening":  state.exchange.cascade_dampening,
+        },
+    )
+    console.print(f"Exported: [bold]{path}[/bold]")
 
 
 def _check_parameter_warnings(param: str, state: SimulationState) -> None:
@@ -592,6 +888,8 @@ def _handle_analyze(args: list[str]) -> None:
         console.print("Parameters:")
         for k, v in result["params"].items():
             console.print(f"  {k}: {v}")
+    elif cmd == "solvency":
+        _handle_solvency_report()
     else:
         print_error(f"Unknown analyze command: {cmd}")
 
@@ -778,6 +1076,8 @@ def process_command(line: str) -> bool:
         _handle_config(args)
     elif cmd == "market":
         _handle_market(args)
+    elif cmd == "report":
+        _handle_solvency_report()
     elif cmd == "regen":
         session.regenerate_positions()
         print_success(f"Regenerated {len(session.positions)} positions")

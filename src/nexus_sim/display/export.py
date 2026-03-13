@@ -211,6 +211,130 @@ def export_comparison_table(
     return str(path)
 
 
+def export_solvency_report(
+    scenario_data: list[dict],
+    recommendations: list[dict],
+    exchange_config: dict,
+    filename: str | None = None,
+) -> str:
+    """Export a solvency recommendation report as PNG."""
+    _setup_style()
+    export_dir = ensure_export_dir()
+
+    if filename is None:
+        mm = exchange_config.get("mm_ratio_pct", 0)
+        bt = exchange_config.get("block_time_ms", 0)
+        filename = f"solvency_report_{mm:.1f}mm_{bt:.0f}ms.png"
+
+    names = [s["name"] for s in scenario_data]
+    liq_pcts = [s["liq_pct"] for s in scenario_data]
+    ins_deltas = [s["insurance_delta"] for s in scenario_data]
+    cascade_depths = [s["cascade_depth"] for s in scenario_data]
+    fill_ratios = [s["worst_fill_ratio"] * 100 for s in scenario_data]
+    statuses = [s["status"] for s in scenario_data]
+
+    STATUS_COLOR = {
+        "SOLVENT": COLORS["success"],
+        "STRESSED": COLORS["warning"],
+        "CRITICAL": "#FF5722",
+        "FAILED": COLORS["danger"],
+    }
+
+    fig = plt.figure(figsize=(18, 14))
+    fig.suptitle("Nexus Exchange — Solvency Report", fontsize=16, color=COLORS["text"], y=0.98)
+
+    from matplotlib.gridspec import GridSpec
+    gs = GridSpec(3, 2, figure=fig, hspace=0.55, wspace=0.35,
+                  top=0.93, bottom=0.08, left=0.07, right=0.97)
+
+    bar_colors = [STATUS_COLOR.get(s, COLORS["text"]) for s in statuses]
+    y_pos = range(len(names))
+
+    # 1. Liquidation %
+    ax1 = fig.add_subplot(gs[0, 0])
+    bars = ax1.barh(list(y_pos), liq_pcts, color=bar_colors, alpha=0.85)
+    ax1.set_yticks(list(y_pos))
+    ax1.set_yticklabels(names, fontsize=8)
+    ax1.set_xlabel("Liquidation %")
+    ax1.set_title("Positions Liquidated per Scenario")
+    ax1.axvline(x=30, color=COLORS["warning"], linestyle="--", alpha=0.5, linewidth=1)
+    ax1.axvline(x=50, color=COLORS["danger"], linestyle="--", alpha=0.5, linewidth=1)
+
+    # 2. Insurance fund delta
+    ax2 = fig.add_subplot(gs[0, 1])
+    delta_colors = [COLORS["success"] if d >= 0 else COLORS["danger"] for d in ins_deltas]
+    ax2.barh(list(y_pos), ins_deltas, color=delta_colors, alpha=0.85)
+    ax2.set_yticks(list(y_pos))
+    ax2.set_yticklabels(names, fontsize=8)
+    ax2.set_xlabel("Fund Delta ($)")
+    ax2.set_title("Insurance Fund Delta per Scenario")
+    ax2.axvline(x=0, color=COLORS["text"], linestyle="-", alpha=0.3, linewidth=1)
+
+    # 3. Max cascade depth
+    ax3 = fig.add_subplot(gs[1, 0])
+    ax3.barh(list(y_pos), cascade_depths, color=bar_colors, alpha=0.85)
+    ax3.set_yticks(list(y_pos))
+    ax3.set_yticklabels(names, fontsize=8)
+    ax3.set_xlabel("Max Cascade Depth")
+    ax3.set_title("Cascade Depth per Scenario")
+    ax3.axvline(x=10, color=COLORS["warning"], linestyle="--", alpha=0.5, linewidth=1)
+
+    # 4. Worst fill ratio
+    ax4 = fig.add_subplot(gs[1, 1])
+    fill_colors = [COLORS["success"] if f >= 85 else COLORS["warning"] if f >= 70 else COLORS["danger"]
+                   for f in fill_ratios]
+    ax4.barh(list(y_pos), fill_ratios, color=fill_colors, alpha=0.85)
+    ax4.set_yticks(list(y_pos))
+    ax4.set_yticklabels(names, fontsize=8)
+    ax4.set_xlabel("Fill % of Mark Price")
+    ax4.set_title("Worst Liquidation Fill Quality")
+    ax4.axvline(x=85, color=COLORS["warning"], linestyle="--", alpha=0.5, linewidth=1)
+    ax4.set_xlim(0, 110)
+
+    # 5. Recommendations + config (full width)
+    ax5 = fig.add_subplot(gs[2, :])
+    ax5.axis("off")
+
+    cfg = exchange_config
+    cfg_str = (
+        f"Config:  {cfg.get('block_time_ms')}ms blocks  ·  "
+        f"{cfg.get('mm_ratio_pct', 0):.1f}% MM ratio  ·  "
+        f"{cfg.get('max_leverage')}x max leverage  ·  "
+        f"${cfg.get('book_depth_usd', 0)/1e6:.1f}M book depth  ·  "
+        f"${cfg.get('insurance_balance', 0):,.0f} insurance  ·  "
+        f"Phase {cfg.get('phase')}  ·  "
+        f"Cascade dampen: {'on' if cfg.get('cascade_dampening') else 'off'}"
+    )
+    ax5.text(0, 1.05, cfg_str, transform=ax5.transAxes,
+             fontsize=9, color=COLORS["muted"] if "muted" in COLORS else "#888",
+             family="monospace")
+
+    SEV_COLOR = {"URGENT": COLORS["danger"], "HIGH": "#FF5722",
+                 "MEDIUM": COLORS["warning"], "LOW": COLORS["primary"], "OK": COLORS["success"]}
+
+    y_cursor = 0.88
+    for rec in recommendations:
+        sev_color = SEV_COLOR.get(rec["severity"], COLORS["text"])
+        label = f"[{rec['severity']}]  {rec['param']}  {rec['current']} → {rec['suggested']}"
+        ax5.text(0.0, y_cursor, label, transform=ax5.transAxes,
+                 fontsize=10, color=sev_color, family="monospace", weight="bold")
+        ax5.text(0.0, y_cursor - 0.07, f"  {rec['reason']}", transform=ax5.transAxes,
+                 fontsize=9, color=COLORS["text"], family="monospace")
+        if rec.get("command"):
+            ax5.text(0.0, y_cursor - 0.13, f"  Fix: {rec['command']}",
+                     transform=ax5.transAxes, fontsize=8, color="#aaaacc", family="monospace")
+        y_cursor -= 0.25
+        if y_cursor < 0:
+            break
+
+    ax5.set_title("Recommendations", loc="left", fontsize=12, color=COLORS["text"], pad=8)
+
+    path = export_dir / filename
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return str(path)
+
+
 def _downsample_plot(ax, x: np.ndarray, y: np.ndarray, max_points: int = 2000, **kwargs) -> None:
     """Plot with downsampling for large datasets."""
     if len(x) > max_points:
